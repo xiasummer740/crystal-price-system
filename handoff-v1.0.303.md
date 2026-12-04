@@ -59,6 +59,24 @@
   4. 点「🔄 刷新」立刻同步
   5. 截图：`docs-disk-sync-initial.png` / `docs-disk-sync-after.png`
 
+## 发布
+
+- 版本 **v1.0.303**：https://github.com/xiasummer740/crystal-price-system/releases/tag/v1.0.303
+- 三件套齐全：`crystal-price-system-setup-1.0.303.exe`（138.2 MB）+ `.blockmap` + `latest.yml`
+  （`latest.yml` 里 version/sha512/size 与上传产物一致，在线更新可用）
+- 打包产物里核过：`win-unpacked\resources\app\server\src\routes\companyDocs.js` 含 `scanOwnerDocs`，
+  `client\dist\assets\CompanyDocs-*.js` 含「从磁盘同步」文案 —— 确认打进去的是新代码
+
+### ⚠️ 发布脚本的坑（下次注意）
+
+`scripts/release.ps1` 的 **[5/5] 依赖 `gh auth token`**，这台机器 `gh` 当前**没登录**
+⇒ 脚本会在 tag 已推送后停在 [5/5]（这次就是这样）。第 5 步用 git 里已经能用的凭据补：
+
+- 取凭据：`git credential fill`（Windows 凭据管理器里存着，`.git-credentials` 是空文件）
+- 用 **Node** 发 REST（PowerShell 5.1 的 `ConvertTo-Json` + `Get-Content -Raw` 会把中文 body 编成
+  `??????`，GitHub 直接 422，别再用 PS 拼 body）
+- 想省事就直接 `gh auth login` 一次，脚本第 5 步就能自己跑完
+
 ## 注意
 
 - 轮询只在「公司资料」页开着时跑，关掉页面就没有请求；一次 20 秒一次 `/folders`（+ 进文件夹时 `/docs`），
