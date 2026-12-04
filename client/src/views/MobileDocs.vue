@@ -73,7 +73,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showConfirmDialog, showNotify, showSuccessToast } from 'vant'
 import { fetchCompanyDocs, fetchCompanyDocsSummary, deleteCompanyDoc, uploadCompanyDocs, fetchMaterialCustomers } from '../utils/api.js'
@@ -166,7 +166,16 @@ onMounted(async () => {
   const c = String(route.query.customer || '').trim()
   if (c) { tab.value = 'customer'; await select(c) }
   else if (options.value.length) await select(options.value[0].name)
+  // 手机常见路径：微信里收到文件 → 传完切回来看。回到前台就重读一次，
+  // 免得看到的是「上次进页面时」的旧列表（后端每次读列表都会扫盘认领新文件）
+  document.addEventListener('visibilitychange', onVisible)
 })
+onBeforeUnmount(() => document.removeEventListener('visibilitychange', onVisible))
+
+function onVisible() {
+  if (document.visibilityState !== 'visible' || !ownerName.value) return
+  loadDocs()
+}
 </script>
 
 <style scoped>

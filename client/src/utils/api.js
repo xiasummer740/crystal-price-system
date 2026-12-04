@@ -601,6 +601,13 @@ export function fetchCompanyDocs(ownerType, ownerName, folderId, billingTitle) {
   if (billingTitle !== undefined && billingTitle !== null) params.title = billingTitle
   return http.get('/company-docs/docs', { params })
 }
+/**
+ * 从头扫一遍磁盘：把手工丢进「公司资料」文件夹里的文件认领进库。
+ * 列表接口本身也会顺带扫（返回 `scan.added`），这个接口是给「刷新」按钮做显式同步用的。
+ */
+export function rescanCompanyDocs(ownerType, ownerName) {
+  return http.post('/company-docs/rescan', { owner_type: ownerType, owner_name: ownerName })
+}
 
 // ===== 资料文件夹 + 过期时间（祥哥 2026-10-29）=====
 export function fetchDocFolders(ownerType, ownerName, billingTitle) {

@@ -5,7 +5,7 @@
       <div class="cdf-bar">
         <button class="cdf-btn primary" @click="startNew">＋ 新建文件夹</button>
         <span class="cdf-hint">默认名「当天日期-自定义」，例如 20261029-ISO9001；体系证书可以一个类目一个文件夹</span>
-        <button class="cdf-btn" @click="load" :disabled="loading">{{ loading ? '刷新中…' : '刷新' }}</button>
+        <button class="cdf-btn" @click="manualRefresh" :disabled="refreshing">{{ refreshing ? '同步中…' : '🔄 刷新' }}</button>
       </div>
 
       <div v-if="showNew" class="cdf-new">
@@ -33,10 +33,12 @@
         <button class="cdf-btn" @click="closeFolder">‹ 返回文件夹</button>
         <b class="cdf-cur">📁 {{ activeFolder.name }}</b>
         <span class="cdf-hint">{{ files.length }} 个文件</span>
+        <button class="cdf-btn" @click="manualRefresh" :disabled="refreshing">{{ refreshing ? '同步中…' : '🔄 刷新' }}</button>
         <button v-if="activeFolder.id" class="cdf-btn" @click="startRename">重命名</button>
         <button v-if="activeFolder.id" class="cdf-btn danger" @click="removeFolder" :disabled="files.length > 0"
           :title="files.length ? '先删掉里面的文件' : '删除空文件夹'">删除文件夹</button>
       </div>
+      <div class="cdf-sync-tip">在资源管理器里直接往这个文件夹丢文件也行 —— 最多 20 秒自动出现，或点「🔄 刷新」立刻同步。</div>
 
       <div class="cdf-drop" :class="{ drag: dragging }" @click="pick"
         @dragover.prevent="dragging = true" @dragleave="dragging = false" @drop.prevent="onDrop">
@@ -53,7 +55,10 @@
           </div>
           <div class="cdf-info">
             <div class="cdf-title" :title="d.file_name">{{ d.title || d.file_name }}</div>
-            <div class="cdf-sub">{{ fmtSize(d.size) }} · {{ (d.created_at || '').slice(0, 10) }}</div>
+            <div class="cdf-sub">
+              {{ fmtSize(d.size) }} · {{ (d.created_at || '').slice(0, 10) }}
+              <span v-if="d.file_missing" class="cdf-miss">⚠ 文件已不在磁盘</span>
+            </div>
           </div>
           <button class="cdf-exp" :class="expiryClass(d)" @click="editExpiry(d)" :title="d.expires_at ? '点击修改过期时间' : '点击设置过期时间'">
             {{ expiryText(d) }}
@@ -127,7 +132,7 @@ import { showConfirmDialog, showSuccessToast, showNotify } from 'vant'
 import {
   fetchDocFolders, createDocFolder, deleteDocFolder, fetchCompanyDocs,
   uploadCompanyDocs, deleteCompanyDoc, copyCompanyDoc, openCompanyDoc, setDocExpiry,
-  renameDocFolder, moveCompanyDoc
+  renameDocFolder, moveCompanyDoc, rescanCompanyDocs
 } from '../utils/api.js'
 
 const props = defineProps({
@@ -156,6 +161,17 @@ const renameOpen = ref(false)
 const renameValue = ref('')
 const moveDoc = ref(null)
 const moveTarget = ref(0)
+const refreshing = ref(false)
+
+/**
+ * 自动刷新节奏（祥哥 2026-12-04）。
+ *
+ * 他要的是「文件夹里多出来的文件，界面自己出现」——后端列表接口每次都会扫磁盘认领，
+ * 前端只要定时再读一次即可；页面切到后台不轮（省电，也免得手机端白跑）。
+ * 20 秒是折中：够快，又不至于每秒去读盘。
+ */
+const POLL_MS = 20000
+let pollTimer = null
 
 const allFolders = computed(() => {
   const list = [...folders.value]
@@ -169,9 +185,9 @@ function todayTag() {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`
 }
 
-async function load() {
+async function load(opts = {}) {
   if (!props.ownerName) { folders.value = []; return }
-  loading.value = true
+  if (!opts.silent) loading.value = true
   try {
     const r = await fetchDocFolders(props.ownerType, props.ownerName, props.billingTitle)
     folders.value = r.data?.folders || []
@@ -181,9 +197,9 @@ async function load() {
       activeFolder.value = hit || null
     }
   } catch (e) {
-    showNotify({ type: 'danger', message: '读取文件夹失败：' + (e.message || '未知错误') })
+    if (!opts.silent) showNotify({ type: 'danger', message: '读取文件夹失败：' + (e.message || '未知错误') })
   } finally {
-    loading.value = false
+    if (!opts.silent) loading.value = false
   }
 }
 
@@ -197,13 +213,54 @@ function closeFolder() {
   files.value = []
 }
 
-async function loadFiles() {
-  if (!activeFolder.value) return
+/**
+ * 读当前文件夹里的文件。
+ * 后端会顺手把磁盘上多出来的文件认领进库，认领了几个就放在 `scan.added` 里 ——
+ * 非静默刷新时给个提示，让「自己冒出来的文件」有解释（否则用户会以为串了）。
+ */
+async function loadFiles(opts = {}) {
+  if (!activeFolder.value) return 0
   try {
     const r = await fetchCompanyDocs(props.ownerType, props.ownerName, activeFolder.value.id, props.billingTitle)
     files.value = r.data || []
+    const added = Number(r.scan?.added) || 0
+    if (added) {
+      emit('changed')          // 左侧客户列表的「N 份资料」跟着更新
+      showNotify({ type: 'primary', message: `发现 ${added} 个磁盘上新增的文件，已加入列表` })
+    }
+    return added
   } catch (e) {
-    showNotify({ type: 'danger', message: '读取文件失败：' + (e.message || '未知错误') })
+    if (!opts.silent) showNotify({ type: 'danger', message: '读取文件失败：' + (e.message || '未知错误') })
+    return 0
+  }
+}
+
+/** 后台静默刷新：不闪烁、不弹错误（轮询/窗口重新聚焦时用） */
+async function silentRefresh() {
+  if (!props.ownerName || document.visibilityState === 'hidden') return
+  await load({ silent: true })
+  if (activeFolder.value) await loadFiles({ silent: true })
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') silentRefresh()
+}
+
+/** 显式刷新：先让后端从头扫一遍磁盘，再重读文件夹与文件列表 */
+async function manualRefresh() {
+  if (!props.ownerName) return
+  refreshing.value = true
+  try {
+    const r = await rescanCompanyDocs(props.ownerType, props.ownerName)
+    const added = Number(r.data?.added) || 0
+    await load()
+    if (activeFolder.value) await loadFiles()
+    emit('changed')
+    showSuccessToast(added ? `从磁盘同步了 ${added} 个文件` : '已是最新（磁盘上没有新文件）')
+  } catch (e) {
+    showNotify({ type: 'danger', message: e?.response?.data?.msg || ('刷新失败：' + (e.message || '未知错误')) })
+  } finally {
+    refreshing.value = false
   }
 }
 
@@ -400,9 +457,20 @@ function fmtSize(n) {
 
 watch(() => props.ownerName, () => { closeFolder(); load() })
 watch(() => props.billingTitle, () => { closeFolder(); load() })
-onMounted(() => { load(); window.addEventListener('paste', onPaste) })
-onBeforeUnmount(() => window.removeEventListener('paste', onPaste))
-defineExpose({ load, closeFolder })
+onMounted(() => {
+  load()
+  window.addEventListener('paste', onPaste)
+  window.addEventListener('focus', silentRefresh)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  pollTimer = setInterval(silentRefresh, POLL_MS)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('paste', onPaste)
+  window.removeEventListener('focus', silentRefresh)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
+})
+defineExpose({ load, closeFolder, manualRefresh })
 </script>
 
 <style scoped>
@@ -413,6 +481,8 @@ defineExpose({ load, closeFolder })
 .cdf-btn.danger { color: #d92d20; border-color: #f3c1c1; }
 .cdf-btn:disabled { opacity: .5; cursor: not-allowed; }
 .cdf-hint { color: #98a2b3; font-size: 12px; flex: 1; }
+.cdf-sync-tip { color: #98a2b3; font-size: 11px; margin: -4px 0 8px; }
+.cdf-miss { color: #d92d20; margin-left: 6px; }
 .cdf-cur { font-size: 14px; }
 .cdf-new { display: flex; gap: 8px; margin-bottom: 10px; }
 .cdf-input { flex: 1; min-width: 0; border: 1px solid #d0d5dd; border-radius: 6px; padding: 7px 9px; font-size: 13px; outline: none; }

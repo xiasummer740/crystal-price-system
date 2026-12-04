@@ -122,6 +122,103 @@ const stamp = () => {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
 }
 
+// ===== 磁盘 → 库：认领「手工放进文件夹」的文件（祥哥 2026-12-04）=====
+//
+// 起因：列表原先**只读库**。他直接往 `公司资料/…/20261204-公司资料/` 里丢了一个
+// 开票资料.docx，界面永远只显示库里那一个 PDF —— 他以为是刷新问题，其实是根本没人读磁盘。
+//
+// 做法：每次读列表前扫一遍该归属的目录，把「磁盘上有、库里没有」的文件认领进库
+// （判重只看**相对路径**）。认领后的记录与上传的完全同构：能预览、下载、设过期、
+// 移动、删除，也照常进出备份。反过来：库里记录的文件被手工删了，列表里标
+// `file_missing`，界面提示「文件已不在磁盘」，不静默假装还在。
+const STAMP_PREFIX = /^\d{8}-\d{6}-[a-z0-9]{4}-/
+/** 认领时跳过：Office 临时锁文件（~$xxx.docx）、隐藏文件、系统缩略图缓存 */
+const SKIP_FILE = /^(~\$|\.|desktop\.ini$|thumbs\.db$)/i
+
+/** 上传时加了「时间戳-随机-」前缀，显示名去掉它；认领进来的文件保持磁盘上的名字 */
+const displayNameOf = (name) => String(name || '').replace(STAMP_PREFIX, '') || String(name || '')
+
+const localStamp = (d) => {
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
+
+/**
+ * 扫描某个归属的目录，把磁盘上多出来的文件认领进库。
+ * @returns {{added:number}} added = 本次认领了几个（0 就说明磁盘上没有新东西）
+ */
+export function scanOwnerDocs(ownerType, ownerName) {
+  const result = { added: 0 }
+  if (!ownerName) return result
+  const base = ownerDir(ownerType, ownerName)
+  let st = null
+  try { st = fs.statSync(base) } catch { return result }   // 目录还没建：没有可认领的
+  if (!st.isDirectory()) return result
+
+  const known = new Set(
+    queryAll('SELECT file_path FROM company_docs WHERE owner_type = ? AND owner_name = ?', [ownerType, ownerName])
+      .map(r => String(r.file_path || ''))
+      .filter(Boolean)
+  )
+  // 目录 → 文件夹。folderDir() 在抬头为空时会多一层「未命名」，所以两套名字都要建索引：
+  // 一个是「文件夹目录」，一个是「抬头目录」（判断手工丢在抬头目录里的文件属于哪个抬头）
+  const folders = queryAll('SELECT id, name, billing_title FROM company_doc_folders WHERE owner_type = ? AND owner_name = ?', [ownerType, ownerName])
+  const folderByDir = new Map()
+  const titleOfDir = new Map()
+  for (const f of folders) {
+    folderByDir.set(folderDir(ownerType, ownerName, f.billing_title || '', f.name), { folderId: Number(f.id) || 0, billingTitle: f.billing_title || '' })
+    titleOfDir.set(safeName(f.billing_title || '', 60), f.billing_title || '')
+  }
+
+  const resolveTarget = (dir) => {
+    const hit = folderByDir.get(dir)
+    if (hit) return hit
+    if (dir === base) return { folderId: 0, billingTitle: '' }        // 归属根目录 = 未分类（公共资料）
+    if (path.dirname(dir) === base) {                                  // 直接躺在抬头目录里
+      const t = titleOfDir.get(path.basename(dir))
+      return { folderId: 0, billingTitle: t === undefined ? '' : t }
+    }
+    return { folderId: 0, billingTitle: '' }                           // 再深的未知目录也认下来，至少别丢
+  }
+
+  let added = 0
+  const walk = (dir) => {
+    let ents = []
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const ent of ents) {
+      const abs = path.join(dir, ent.name)
+      if (ent.isDirectory()) { walk(abs); continue }
+      if (!ent.isFile() || SKIP_FILE.test(ent.name)) continue
+      const ext = extOf(ent.name)
+      if (!ALLOWED_EXT.has(ext)) continue          // 与上传同一套白名单（exe/svg/html 一律不进库）
+      const rel = relOf(abs)
+      if (known.has(rel)) continue
+      const { folderId, billingTitle } = resolveTarget(dir)
+      let size = 0
+      let created = localStamp(new Date())
+      try {
+        const fst = fs.statSync(abs)
+        size = fst.size || 0
+        created = localStamp(fst.mtime)            // 用文件修改时间排序，别让旧文件冒充“刚上传”
+      } catch {}
+      execute(
+        `INSERT INTO company_docs (owner_type, owner_name, category, title, file_name, file_path, ext, size, mime, note, folder_id, expires_at, billing_title, created_at)
+         VALUES (?, ?, '', ?, ?, ?, ?, ?, '', '', ?, '', ?, ?)`,
+        [ownerType, ownerName, displayNameOf(ent.name).slice(0, 200), ent.name.slice(0, 200), rel, ext, size, folderId, billingTitle, created]
+      )
+      known.add(rel)
+      added++
+    }
+  }
+  walk(base)
+  if (added) {
+    saveNow()
+    result.added = added
+    console.log(`[company-docs] 从磁盘认领 ${added} 个文件（${ownerType}/${ownerName}）`)
+  }
+  return result
+}
+
 const upload = multer({
   storage: multer.diskStorage({
     destination: (req, _file, cb) => {
@@ -164,6 +261,13 @@ const upload = multer({
   }
 })
 
+/** 库里记着、磁盘上却没有（他在资源管理器里手工删了 / 挪走了）—— 界面上要说清楚，别点开才 404 */
+const fileMissingOf = (rel) => {
+  const s = String(rel || '')
+  if (!s) return true
+  try { return !fs.existsSync(absOf(s)) } catch { return true }
+}
+
 const shape = (r) => ({
   id: r.id,
   owner_type: r.owner_type,
@@ -182,14 +286,23 @@ const shape = (r) => ({
   created_at: r.created_at || '',
   // is_image 只对**浏览器能直接渲染**的图片为真：HEIC/TIFF 也允许上传（iPhone 拍照/扫描件常见），
   // 但它们解不出来，界面要走「文件图标 + 用系统程序打开」，否则会显示成破图
-  is_image: PREVIEWABLE_IMAGE.has(String(r.ext || '').toLowerCase())
+  is_image: PREVIEWABLE_IMAGE.has(String(r.ext || '').toLowerCase()),
+  // true = 库里还有这条、磁盘上文件已经没了（手工删/挪走）。界面据此提示，避免点开 404
+  file_missing: fileMissingOf(r.file_path)
 })
 
 // ===== 列表：某归属下的所有资料 =====
+// 每次读列表前先认领一遍磁盘上的新文件（祥哥 2026-12-04：手工丢进文件夹的文件看不见）。
+// `scan=0` 可跳过（批量导出/内部调用时用，省掉扫描）。
 router.get('/docs', (req, res) => {
   const ownerType = req.query.owner_type === 'self' ? 'self' : 'customer'
   const ownerName = String(req.query.owner_name || '').trim()
   if (!ownerName) return res.status(400).json({ code: 1, msg: '缺少归属名（客户名或主体名）' })
+  let scan = { added: 0 }
+  if (String(req.query.scan ?? '1') !== '0') {
+    try { scan = scanOwnerDocs(ownerType, ownerName) }
+    catch (e) { console.warn('[company-docs] 扫描磁盘失败（不影响读库）:', e.message) }
+  }
   let sql = `SELECT * FROM company_docs WHERE owner_type = ? AND owner_name = ?`
   const params = [ownerType, ownerName]
   if (req.query.folder_id !== undefined) {
@@ -202,7 +315,20 @@ router.get('/docs', (req, res) => {
   }
   sql += ' ORDER BY created_at DESC, id DESC'
   const rows = queryAll(sql, params)
-  res.json({ code: 0, data: rows.map(shape), categories: DOC_CATEGORIES })
+  res.json({ code: 0, data: rows.map(shape), categories: DOC_CATEGORIES, scan })
+})
+
+// ===== 显式重扫（界面上的「刷新」按钮 / 「从磁盘同步」）=====
+router.post('/rescan', (req, res) => {
+  try {
+    const ownerType = req.body?.owner_type === 'self' ? 'self' : 'customer'
+    const ownerName = String(req.body?.owner_name || '').trim()
+    if (!ownerName) return res.status(400).json({ code: 1, msg: '缺少归属名' })
+    const r = scanOwnerDocs(ownerType, ownerName)
+    res.json({ code: 0, data: r, msg: r.added ? `从磁盘认领了 ${r.added} 个文件` : '磁盘上没有新文件' })
+  } catch (e) {
+    res.status(500).json({ code: 1, msg: '扫描磁盘失败: ' + e.message })
+  }
 })
 
 // ===== 资料文件夹（日期+自定义）=====
@@ -217,6 +343,9 @@ router.get('/folders', (req, res) => {
     const ownerType = req.query.owner_type === 'self' ? 'self' : 'customer'
     const ownerName = String(req.query.owner_name || '').trim()
     if (!ownerName) return res.status(400).json({ code: 1, msg: '缺少归属名' })
+    // 先认领磁盘上的新文件，否则「N 个文件」的计数会落后于磁盘
+    try { scanOwnerDocs(ownerType, ownerName) }
+    catch (e) { console.warn('[company-docs] 扫描磁盘失败（不影响文件夹列表）:', e.message) }
     let folderSql = 'SELECT * FROM company_doc_folders WHERE owner_type = ? AND owner_name = ?'
     const folderParams = [ownerType, ownerName]
     const titleFilter = req.query.title !== undefined && req.query.title !== null ? String(req.query.title) : null

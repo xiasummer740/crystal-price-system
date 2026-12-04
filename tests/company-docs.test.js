@@ -211,3 +211,110 @@ describe('公司资料 / 开票资料库', () => {
     assert.equal(r.status, 400)
   })
 })
+
+/**
+ * 磁盘 → 库的「认领」（祥哥 2026-12-04 反馈）。
+ *
+ * 他的原话：往文件夹里手动丢了一个 开票资料.docx，界面上永远只有那一个 PDF，
+ * 「不会自动刷新」。根因不是刷新 —— 列表原先**只读库**，磁盘上新文件根本没人看。
+ *
+ * 这里钉住：
+ *   - 磁盘上多出来的文件，读列表时自动入列（同一个文件只认领一次，不重复）
+ *   - 认领的归属正确：文件夹里的 → 那个文件夹；归属根目录的 → 未分类
+ *   - 白名单/临时文件照样不收（exe、~$ 锁文件）
+ *   - 反方向：库里记着但磁盘上没了 → file_missing 标出来
+ */
+describe('公司资料 · 磁盘上的新文件也会自动入列', () => {
+  const SYNC_CUST = '磁盘同步客户乙'
+  const TITLE = '深圳晶科鑫'
+  const ownerRoot = () => path.join(DOCS_ROOT, '客户', SYNC_CUST)
+
+  it('① 文件夹里手动丢的文件：读列表就认领，且只认领一次', async () => {
+    const mk = await request.post('/api/company-docs/folders')
+      .send({ owner_type: 'customer', owner_name: SYNC_CUST, name: '20261204-公司资料', title: '' })
+    assert.equal(mk.status, 200, JSON.stringify(mk.body))
+    const folderId = mk.body.data.id
+
+    // 模拟他在资源管理器里直接把文件拖进去（不经过上传接口）
+    const dir = path.join(ownerRoot(), '未命名', '20261204-公司资料')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, '开票资料.docx'), Buffer.from('docx-bytes'))
+    fs.writeFileSync(path.join(dir, '~$开票资料.docx'), Buffer.from('lock'))       // Office 锁文件，不认领
+    fs.writeFileSync(path.join(dir, '木马.exe'), Buffer.from('MZ'))                 // 白名单外，不认领
+
+    const first = await request.get('/api/company-docs/docs')
+      .query({ owner_type: 'customer', owner_name: SYNC_CUST, folder_id: folderId })
+    assert.equal(first.status, 200, JSON.stringify(first.body))
+    assert.equal(first.body.scan.added, 1, '应只认领 1 个（docx）')
+    assert.equal(first.body.data.length, 1)
+    const doc = first.body.data[0]
+    assert.equal(doc.file_name, '开票资料.docx')
+    assert.equal(doc.title, '开票资料.docx')
+    assert.equal(doc.folder_id, folderId)
+    assert.equal(doc.ext, 'docx')
+    assert.equal(doc.size, 'docx-bytes'.length)
+    assert.equal(doc.file_missing, false)
+
+    // 再读一次：不能重复认领
+    const second = await request.get('/api/company-docs/docs')
+      .query({ owner_type: 'customer', owner_name: SYNC_CUST, folder_id: folderId })
+    assert.equal(second.body.scan.added, 0, '同一个文件不该认领两次')
+    assert.equal(second.body.data.length, 1)
+    assert.equal(second.body.data[0].id, doc.id)
+
+    // 文件夹列表的「N 个文件」也要跟上
+    const fl = await request.get('/api/company-docs/folders').query({ owner_type: 'customer', owner_name: SYNC_CUST })
+    const f = fl.body.data.folders.find(x => x.id === folderId)
+    assert.equal(f.total, 1)
+  })
+
+  it('② 归属根目录丢的文件 → 未分类；带抬头的文件夹 → 抬头也要对', async () => {
+    // 根目录（= 未分类）
+    fs.mkdirSync(ownerRoot(), { recursive: true })
+    fs.writeFileSync(path.join(ownerRoot(), '营业执照.jpg'), Buffer.from('jpg'))
+
+    // 带抬头的文件夹：目录在 <归属>/<抬头>/<文件夹名>/
+    const mk = await request.post('/api/company-docs/folders')
+      .send({ owner_type: 'customer', owner_name: SYNC_CUST, name: '20261101-ISO9001', title: TITLE })
+    assert.equal(mk.status, 200, JSON.stringify(mk.body))
+    const folderId = mk.body.data.id
+    const tdir = path.join(ownerRoot(), TITLE, '20261101-ISO9001')
+    fs.mkdirSync(tdir, { recursive: true })
+    fs.writeFileSync(path.join(tdir, '证书.pdf'), Buffer.from('%PDF-1.7'))
+
+    const root = await request.get('/api/company-docs/docs')
+      .query({ owner_type: 'customer', owner_name: SYNC_CUST, folder_id: 0 })
+    const yingye = root.body.data.find(d => d.file_name === '营业执照.jpg')
+    assert.ok(yingye, '根目录的文件应认成未分类')
+    assert.equal(yingye.folder_id, 0)
+    assert.equal(yingye.billing_title, '')
+
+    const titled = await request.get('/api/company-docs/docs')
+      .query({ owner_type: 'customer', owner_name: SYNC_CUST, folder_id: folderId, title: TITLE })
+    const cert = titled.body.data.find(d => d.file_name === '证书.pdf')
+    assert.ok(cert, '带抬头文件夹里的文件要能被抬头筛选看到')
+    assert.equal(cert.billing_title, TITLE)
+  })
+
+  it('③ 显式重扫接口：有新增报新增，没新增报 0', async () => {
+    fs.writeFileSync(path.join(ownerRoot(), '对账单.xlsx'), Buffer.from('PK'))
+    const r1 = await request.post('/api/company-docs/rescan').send({ owner_type: 'customer', owner_name: SYNC_CUST })
+    assert.equal(r1.status, 200, JSON.stringify(r1.body))
+    assert.equal(r1.body.data.added, 1)
+    assert.match(r1.body.msg, /认领/)
+    const r2 = await request.post('/api/company-docs/rescan').send({ owner_type: 'customer', owner_name: SYNC_CUST })
+    assert.equal(r2.body.data.added, 0)
+    assert.match(r2.body.msg, /没有新文件/)
+  })
+
+  it('④ 库里记着、磁盘上被手工删了 → file_missing=true（别点开才 404）', async () => {
+    const list = await request.get('/api/company-docs/docs').query({ owner_type: 'customer', owner_name: SYNC_CUST })
+    const target = list.body.data.find(d => d.file_name === '对账单.xlsx')
+    assert.ok(target)
+    fs.unlinkSync(path.join(ownerRoot(), '对账单.xlsx'))
+    const again = await request.get('/api/company-docs/docs').query({ owner_type: 'customer', owner_name: SYNC_CUST })
+    const after = again.body.data.find(d => d.id === target.id)
+    assert.ok(after, '库里这条不该被自动删掉（可能只是临时挪走）')
+    assert.equal(after.file_missing, true)
+  })
+})

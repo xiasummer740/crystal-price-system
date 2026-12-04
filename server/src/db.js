@@ -644,6 +644,13 @@ export async function initDb() {
   `)
   try { db.run('ALTER TABLE company_docs ADD COLUMN folder_id INTEGER DEFAULT 0') } catch {}
   try { db.run("ALTER TABLE company_docs ADD COLUMN expires_at TEXT DEFAULT ''") } catch {}
+  // 抬头相关列：上面 310~313 行那批 ALTER 写在**建表之前**，全新数据库第一次启动时表还不存在，
+  // 全部被 catch 吞掉 ⇒ 首次安装后一用抬头筛选就 "no such column: billing_title"。
+  // 这里在建表之后再补一次（幂等，老库已有时直接抛异常被吞）。
+  try { db.run("ALTER TABLE company_docs ADD COLUMN title TEXT DEFAULT ''") } catch {}
+  try { db.run("ALTER TABLE company_doc_folders ADD COLUMN title TEXT DEFAULT ''") } catch {}
+  try { db.run("ALTER TABLE company_docs ADD COLUMN billing_title TEXT DEFAULT ''") } catch {}
+  try { db.run("ALTER TABLE company_doc_folders ADD COLUMN billing_title TEXT DEFAULT ''") } catch {}
 
   // 自己公司主体（多家抬头）：开票资料字段，一家一行
   db.run(`
